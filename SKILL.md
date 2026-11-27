@@ -1,134 +1,66 @@
 ---
 name: ida-re
-description: 使用本机 IDA Pro 9.5 (idalib) 环境进行逆向工程分析。直接导入 ida_session 模块进行编排，访问完整原生 IDAPython 能力。
+description: 本机逆向工程工具与资源索引：IDA Pro 9.5 (idalib / FLIRT / flair) 及 LLVM (llvm-objdump 等)、MSVC/WinDbg、.NET/Wasm 与 Python 分析工具路径。
 ---
 
-# idalib Runtime & IDAPython Primitives
+# 本机逆向工具与资源索引
 
-本机已就绪 IDA 9.5 64位无头环境（`idalib`）与 Hex-Rays 反编译引擎。可在任何 Python 脚本中直接导入 `ida_session`。
+本机已安装 IDA Pro 9.5，可自行查阅 API 并直接调用原生 `idalib` 与 IDAPython，同时备有以下本机逆向工具与库。
 
-## 运行约束
+## idalib 与 IDAPython
 
-- **主线程**：idalib 只能在主线程调用；在工作线程中打开会抛出 `RuntimeError: Function can be called from the main thread only`。
-- **单库**：同一进程同一时间只能打开一个数据库；嵌套 `IDASession` 会失败（`code: -1`），多目标请顺序处理。
-- **会话生命周期**：所有方法与数据库元数据属性只能在 `with` 块内使用；关闭后调用会抛出 `RuntimeError`。
-- **数据库损坏与恢复（Internal Error 1228）**：运行时可能随机遭遇 `FATAL ERROR: Oops! internal error 1228 occurred.` 内部故障，诱发原因未知。该故障会导致 IDA 的 `.i64` 等数据库文件损坏。
-  - **恢复方案**：发生后必须删除已损坏的旧数据库文件并重新载入原始二进制重建。
-  - **备份策略**：若目标二进制体积较大（自动分析耗时漫长），生成数据库后应先行备份数据库文件（如 `.i64`），避免突发损坏后重复消耗重建时间。
-
-## 模块导入与环境就绪
-
-```python
-from ida_session import (
-    IDASession,  # 数据库生命周期与原子原语上下文管理器
-    FuncRef,     # func_at / xrefs_with_owner 返回的命名元组
-    OwnedXref,   # xrefs_with_owner 返回的命名元组
-    # 原生 IDAPython 模块直通：
-    ida_auto,
-    ida_bytes,
-    ida_funcs,
-    ida_hexrays,
-    ida_ida,
-    ida_idaapi,
-    ida_name,
-    ida_typeinf,
-    idautils,
-    idc,
-)
-```
-
-## 核心原子原语
-
-### `IDASession(target_path: str | os.PathLike[str], save: bool = True, auto_analysis: bool = None)`
-- **生命周期管理**：自动调度 `idapro.open_database`（`run_auto_analysis=True` 时自身会同步等待分析完成）、`ida_hexrays.init_hexrays_plugin()` 与安全关闭。
-- **参数行为**：
-  - `target_path`: 原始二进制（.exe/.dll/.elf 等）或已生成的 IDA 数据库（.i64/.idb）。
-  - `auto_analysis`: 默认为智能判定（原始二进制自动触发并等待分析；`.i64` 直接挂载；`.idb` 由 IDA 9 自动转换为同目录 `.i64`，会产生落盘文件）。
-  - `save`: 退出时是否落盘，默认 `True`；上下文内抛出异常时不落盘。`save=False` 不阻止内存修改。
-- **核心原子方法**：
-  - `session.decompile(target: int | str) -> ida_hexrays.cfuncptr_t`: 反编译指定地址或符号，返回原始 Hex-Rays AST 对象（通过 `str(cfunc)` 获取伪代码，通过 `cfunc.get_lvars()` 访问原始局部变量，通过 `cfunc.body` 访问 Ctree）。失败时抛出 `RuntimeError`，消息包含 Hex-Rays 的 `desc()` 与错误码。
-  - `session.to_ea(target: int | str) -> int`: 解析顺序为「符号名 → 十六进制（`0x` 前缀可选）→ 报错」。纯数字字符串按十六进制解析；十进制请直接传 `int`。结果必须落在当前数据库的映射范围内，否则抛出 `ValueError`。
-  - `session.name(target: int | str) -> str`: 获取符号或函数名；函数内部地址回退为所属函数名。
-  - `session.rename(target: int | str, new_name: str) -> bool`: 仅在名称精确生效时返回 `True`；名称冲突或非法时返回 `False` 且不改动，不会自动追加后缀或清洗字符。
-  - `session.set_comment(target: int | str, comment: str, repeatable: bool = False) -> bool`: 设置注释。
-  - `session.xrefs_to(target: int | str, flags: int = 0) -> Iterator[xref]`: 返回指向目标的所有原生交叉引用迭代器；`flags` 透传给 `idautils.XrefsTo`。
-  - `session.xrefs_from(target: int | str, flags: int = 0) -> Iterator[xref]`: 返回源自目标的所有原生交叉引用迭代器；`flags` 透传给 `idautils.XrefsFrom`。
-  - `session.func_at(target: int | str) -> FuncRef | None`: 返回地址所属函数；不在任何函数内（如 `.rdata` 数据）时返回 `None`。`FuncRef` 为命名元组 `(start_ea, name, size)`：`size` 由 IDA 原生 `calc_func_size` 系列计算（计入 tail 碎片）。需要 `func_t` 本体（flags、frame、tail 链）时直接调用 `ida_funcs.get_func(ea)`。
-  - `session.names_like(pattern: str | re.Pattern[str]) -> Iterator[tuple[int, str]]`: 按 `re.search` 语义筛选符号名，逐项产出 `(ea, name)`；`"add"` 会命中 `smoke_add`，精确匹配请用 `^...$` 锚定。顺序沿用 IDA 名称表。
-  - `session.xrefs_with_owner(target: int | str, flags: int = 0) -> Iterator[OwnedXref]`: 指向目标的交叉引用与其来源地址所属函数一并产出。`OwnedXref` 为命名元组 `(xref, owner)`：`xref` 是原生 xref 对象，`owner` 为 `FuncRef` 或 `None`（来源位于函数之外，如数据引用）。
-  - `session.functions() -> Iterator[int]`: 遍历全库函数入口地址。
-  - `session.strings() -> idautils.Strings`: 返回原生 `idautils.Strings` 可迭代对象（元素为 `StringItem`）。
-  - `session.min_ea`, `session.max_ea`, `session.proc_name`, `session.hexrays_available`: 数据库元数据属性。
-
-所有接受 `target: int | str` 的方法都经 `to_ea` 解析。无法解析或未映射时会抛出 `ValueError`。
+- **IDA 安装目录**：`C:\Program Files\IDA Professional 9.5\`
+- **idalib 目录**：`C:\Program Files\IDA Professional 9.5\idalib\`（包含 `README.txt`、`examples\`、`python\`）
+- **IDAPython 模块目录**：`C:\Program Files\IDA Professional 9.5\python\`
+- **Python 包**：系统默认 `python`（3.14）已安装并激活 `idapro`（可直接 `import idapro`），并装有 `ida-domain`
+- **IDA 配套工具**（位于 IDA 安装目录下）：
+  - `idat.exe`
+  - `tools\flair\`：`pcf.exe`、`pelf.exe`、`pmacho.exe`、`plb.exe`、`sigmake.exe`、`dumpsig.exe`、`go2pat\`
+  - `tools\tilib\tilib.exe`
+  - `dbgsrv\`：`win64_remote.exe`、`win32_remote32.exe`、`linux_server*`、`android_*_server`、`mac_server*`
 
 ## FLIRT 签名
 
-IDA 9.x 扩展签名位于 `%APPDATA%\Hex-Rays\IDA Pro\signatures-bundles\`（配对 `.sig` 与 `.metadata`，无 `.til`）。匹配后仅重命名未命名函数（`sub_*`）并置 `FUNC_LIB`，函数原型仍靠调用点推断。IDA 默认不自动加载该目录，需手动或脚本引入。
+本机存在三处 FLIRT 签名目录（无 `.til` 配套文件）：
 
----
+- **IDA 内置签名**：`C:\Program Files\IDA Professional 9.5\sig\`（按架构子目录组织，如 `pc\`、`arm\`）
+- **用户签名目录**：`%APPDATA%\Hex-Rays\IDA Pro\sig\`（按架构子目录组织）
+- **扩展签名包**：`%APPDATA%\Hex-Rays\IDA Pro\signatures-bundles\`（IDA 默认不自动加载，需按需手动或脚本引入）
 
-### 1. 签名选择
+FLIRT 匹配仅重命名默认占位名称函数（`sub_*`）并标记 `FUNC_LIB`，不提供完整类型库，函数原型仍依赖调用点传播与推断。
 
-归属以 `.metadata` 的 `Variables` 字段为准（`package` / `arch` / `version` 等），包内版本可能滞后于最新工具链。
+### 扩展签名包结构与选型
 
-| 目标      | 路径模式                                                                 | 选择策略                                               |
-| --------- | ------------------------------------------------------------------------ | ------------------------------------------------------ |
-| **Rust**  | `rust/<triple>/rust_<ver>_<triple>.sig`、`rust/rust_bundle_<triple>.sig` | 首选精确版本；次选合并包（仅部分 triple 支持）。       |
-| **Go**    | `golang/stdlibs/golang_std_<arch>_<ABI>.sig`                             | 多版本合并包（含 `runtime` 与 std），按架构与 ABI 选。 |
-| **MSVC**  | `windows/vs-channels/<pkg>/Microsoft.<pkg>_<arch>.sig`                   | 按库类型（CRT/MFC/ATL）与架构选。                      |
-| **Linux** | `linux/<distro>/<distro>-<pkg>-<arch>.sig`                               | 按发行版、包名与架构选。                               |
+`signatures-bundles\` 内每个 `.sig` 均配对同名 `.metadata` 文本文件。可用 `.metadata` 中的 `Variables`（目标/架构/包/版本）与 `Included libraries` 段落核实精确覆盖范围（包内版本可能滞后于最新工具链）：
 
-> **Rust 版本定位**：从二进制字符串提取 `/rustc/<40位 commit>/library/...`，在 Rust 仓库执行 `git tag --contains <commit>` 确认版本。无精确签名时选邻近版本。
+| 生态      | 路径模式                                                                 | 说明                                                       |
+| --------- | ------------------------------------------------------------------------ | ---------------------------------------------------------- |
+| **Rust**  | `rust/<triple>/rust_<ver>_<triple>.sig`、`rust/rust_bundle_<triple>.sig` | 优先匹配精确版本；无精确包时可选邻近版本或 `rust_bundle_*` |
+| **Go**    | `golang/stdlibs/golang_std_<arch>_<ABI>.sig`                             | 多版本合并包（含 `runtime` 与标准库），按架构与 ABI 区分   |
+| **MSVC**  | `windows/vs-channels/<pkg>/Microsoft.<pkg>_<arch>.sig`                   | 涵盖 `CRT-*`、`MFC*`、`ATL`、`Win10SDK`、`Win11SDK`        |
+| **Linux** | `linux/<distro>/<distro>-<pkg>-<arch>.sig`                               | 按发行版（`debian` / `ubuntu`）、包名与架构区分            |
 
----
+- **Rust 工具链版本线索**：二进制内通常残留 `/rustc/<40位 commit>/library/...` 路径字符串，可通过该 commit 对应工具链版本来筛选 `rust_<ver>_<triple>.sig`。
 
-### 2. 脚本应用示例
+## 本机工具索引
 
-```python
-import ida_auto, ida_funcs
+### 已在 `PATH`
 
-before = ida_funcs.get_idasgn_qty()
-ida_funcs.plan_to_apply_idasgn(r"C:\path\to\target.sig")
-ida_auto.auto_wait()
+- **LLVM 23.1.5**（`C:\Program Files\LLVM\bin\`）：`llvm-objdump`、`llvm-readobj`、`llvm-nm`、`llvm-strings`、`llvm-size`、`llvm-objcopy`、`llvm-cxxfilt`、`llvm-pdbutil`、`llvm-symbolizer`、`lldb`、`lldb-server`、`clang`、`clang++`、`lld-link`、`ld.lld`、`wasm-ld`（未附带 `llvm-readelf`、`llvm-dwarfdump`、`llvm-mc`；`llvm-cxxfilt` 仅支持 GNU/Itanium）
+- **语言与生态**：`ilspycmd`、`go`（含 `go version -m`、`go tool objdump`、`go tool nm`）、`rustc`、`cargo`、`dotnet`
+- **通用与辅助**：`openssl`、`sqlite3`、`adb`、`mitmdump` / `mitmproxy`、`od`（`PATH` 中 `link.exe` 为 `C:\Program Files\coreutils\bin\link.exe`）
 
-for i in range(before, ida_funcs.get_idasgn_qty()):
-    path, optlibs, matches = ida_funcs.get_idasgn_desc_with_matches(i)
-    print(f"{path} -> {matches} matches")
-```
+### 不在 `PATH`（需完整路径）
 
-## 典型编排范式
+- **MSVC**（`C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.52.37025\bin\Hostx64\x64\`，可用 `C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe` 定位）：`dumpbin.exe`、`undname.exe`、`editbin.exe`
+- **Windows Kits 调试器**（`C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\`，另有 `x86\`、`arm64\`）：`cdb.exe`、`ntsd.exe`、`dbh.exe`、`symchk.exe`、`dumpchk.exe`、`gflags.exe`
+- **Windows SDK**（`C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\`）：`signtool.exe`
+- **MSYS2**（`C:\Program Files\msys64\usr\bin\`）：`readelf.exe`、`objdump.exe`、`nm.exe`、`strings.exe`、`file.exe`、`c++filt.exe`、`addr2line.exe`、`strip.exe`、`hexdump.exe`
+- **.NET**：`C:\Users\apoint123\Tools\dnSpy-net-win64\dnSpy.Console.exe`（同目录含 `dnSpy.exe`）
+- **WebAssembly**（`C:\Users\apoint123\Tools` 下子目录不在 `PATH`）：
+  - `C:\Users\apoint123\Tools\wabt-1.0.41\bin\`：`wasm-objdump`、`wasm2wat`、`wasm-decompile`、`wasm2c`、`wasm-strip`、`wasm-validate`
+  - `C:\Users\apoint123\Tools\binaryen-version_130\bin\`：`wasm-dis`、`wasm-as`、`wasm-opt`、`wasm2js`
 
-### 上下文管理器与原子查询（Ad-hoc 脚本）
+### Python 分析库（默认 `python` 3.14 环境）
 
-```powershell
-& {
-@'
-import json
-from ida_session import IDASession
-
-with IDASession("target.exe.i64") as session:
-    # 1. 反编译函数
-    cfunc = session.decompile("main")
-    print(str(cfunc))
-
-    # 2. 交叉引用分析
-    target_ea = session.to_ea("target_symbol")
-    callers = [hex(x.frm) for x in session.xrefs_to(target_ea)]
-    print(json.dumps({"symbol": "target_symbol", "callers": callers}))
-
-    # 3. 引用方宿主函数（名称 + 含 tail 碎片的函数大小）
-    for item in session.xrefs_with_owner(target_ea):
-        owner = item.owner
-        site = owner.name if owner else "<outside any function>"
-        size = owner.size if owner else 0
-        print(hex(item.xref.frm), item.xref.type, site, size)
-
-    # 4. 按正则枚举符号
-    for ea, name in session.names_like(r"^sub_[0-9A-F]+$"):
-        print(hex(ea), name, session.func_at(ea))
-'@ | python -
-}
-```
-
-这些方法只做「地址 → 结构」的导航：`OwnedXref` 保留未经改动的原生 xref 对象，函数大小取自 IDA 原生计算（含 tail 碎片），不裁剪字段。
+- `pefile`、`dnfile`、`kaitaistruct`、`idapro`、`ida_domain`、`Crypto`（`pycryptodome`）、`Cryptodome`（`pycryptodomex`）、`zstandard`、`frida`
